@@ -295,14 +295,23 @@ Switching activation functions changes which neurons stay "alive." Under ReLU, H
 
 ### Learning rate & optimiser — implication
 
-η does not change *what* the gradient is — only how far each weight moves per step. SGD applies η uniformly to every weight. Adam tracks each weight's own gradient history and adapts its effective step size individually — weights with large, consistent gradients get dampened, weights with small or noisy gradients get amplified. This makes Adam far more forgiving of an imperfect η, which is why it's the default choice for most real-world training.
+An **optimiser** determines *how* the learning rate is applied to each weight — a single global step, or a different effective step per weight, often smoothed by momentum or adaptive scaling. Two ideas do most of the work:
 
-**When to use which optimiser:**
+- **Momentum** — instead of moving by the current gradient alone, the optimiser keeps a running "velocity" `v` that blends in most of the previous step (weighted by `μ`, typically 0.9) plus a bit of the new gradient. Repeated gradients pointing the same way build up speed, like a ball rolling downhill; gradients that keep flipping direction (noise) partly cancel out instead of jerking the weight back and forth.
+- **Adaptive learning rate** — instead of one global η applied to every weight, each weight gets its own effective step size, scaled down for weights whose gradients have historically been large (they're already moving fast, so take smaller careful steps) and left larger for weights with small, infrequent gradients (they need bigger steps to catch up).
 
-| Optimiser | Typical η range | Best for |
-|---|---|---|
-| SGD | 0.01 – 0.1 | Small, simple problems (like this walkthrough); maximum interpretability |
-| Adam | 0.0001 – 0.01 (default 0.001) | Almost everything else — deep networks, sparse gradients, real-world data |
+**The key difference:** momentum changes the step's *direction* — it looks at the *history of which way* a weight has been moving and smooths that path over time, but every weight still shares the same η. Adaptive scaling changes the step's *size* — it looks at the *history of how large* a weight's gradients have been and gives that one weight its own personal η, but says nothing about direction or smoothing. They're often combined: Adam applies both to the same weight at once.
+
+| Optimiser | Update rule | Key trait | Best for |
+|---|---|---|---|
+| **Plain SGD** | `W = W − η·grad` | No momentum, no adaptation — every weight moves by exactly η times its own gradient, every step. | Small nets; full manual control (used in this walkthrough) |
+| **SGD + Momentum** | `v = μv − η·grad; W = W + v` | Smooths noisy gradients, carries speed through small plateaus. One extra hyperparameter, μ (default 0.9). | Vision tasks |
+| **Adam** | `m = β₁m + (1−β₁)grad`<br>`v = β₂v + (1−β₂)grad²`<br>`W = W − η·m/(√v+ε)` | Combines both ideas: `m` is a momentum-style average of the gradient, `v` scales η per weight. Fast, forgiving of η. | Default for most deep-learning tasks |
+| **RMSprop** | `v = βv + (1−β)grad²`<br>`W = W − η·grad/(√v+ε)` | Same per-weight adaptive scaling as Adam, but no momentum term. | RNNs, reinforcement learning |
+| **Adagrad** | `G += grad²`<br>`W = W − η·grad/(√G+ε)` | Adaptive, but `G` only ever grows (no decay) — the effective step size keeps shrinking. | Sparse data, e.g. word embeddings |
+| **Mini-batch GD** | Any rule above, gradient averaged over a batch | Not a separate update rule — it's *how the gradient is computed* before any optimiser uses it, averaged over ~32–64 examples to smooth out per-example noise. | Standard in virtually all modern training |
+
+**Rule of thumb:** default to Adam (`lr=0.001`) with mini-batches of 32–64; switch to SGD with momentum (`lr=0.01–0.1`) if you want tighter manual control once the loss curve looks stable.
 
 [⬆ Back to top](#table-of-contents)
 
@@ -312,13 +321,17 @@ Switching activation functions changes which neurons stay "alive." Under ReLU, H
 
 Every code section below maps directly back either to a walkthrough step or to a specific diagnostic:
 
-| Code section | Maps to |
-|---|---|
-| **Architecture** (`nn.Sequential`) | Steps 1–3 (forward pass structure) |
-| **Loss & optimiser** (`BCELoss`, `SGD`) | Step 4 |
-| **Capacity check** (`total_params` vs. dataset size) | Diagnostic: is the model too large for the data? |
-| **Training loop** (`loss.backward()`, `optimizer.step()`) | Steps 4–5 (backprop + gradient descent), repeated per batch |
-| **Validation** (forward-only, no `backward()`) | Diagnostic: is the model overfitting? |
+| # | Code section | Maps to |
+|---|---|---|
+| 1 | **Install & verify** | Environment setup — not part of the walkthrough itself |
+| 2 | **Tensors & `requires_grad`** | The same H1/H2 weights from Steps 1–3, as real PyTorch tensors |
+| 3 | **Architecture** (`nn.Sequential`) | Steps 1–3 (forward pass structure) |
+| 4 | **Data preparation** | Where `X_batch` / `y_batch` actually come from |
+| 5 | **Loss & optimiser** (`BCELoss`, `SGD`) | Step 4 |
+| 6 | **Capacity check** (`total_params` vs. dataset size) | Diagnostic: is the model too large for the data? |
+| 7 | **Training loop** (`loss.backward()`, `optimizer.step()`) | Steps 4–5 (backprop + gradient descent), repeated per batch |
+| 8 | **Validation** (forward-only, no `backward()`) | Diagnostic: is the model overfitting? |
+| 9 | **Diagnostics** | Reading the signals from Sections 6–8 together |
 
 ```python
 model = nn.Sequential(
@@ -328,18 +341,72 @@ model = nn.Sequential(
     nn.Sigmoid()
 )
 criterion = nn.BCELoss()                      # matches Step 4's -log(ŷ)
-optimizer = optim.SGD(model.parameters(), lr=0.1)
+optimizer = optim.SGD(model.parameters(), lr=0.1)   # tune: switch to Adam for faster convergence on real data
 
-for epoch in range(20):
-    for X_batch, y_batch in dataloader:
-        optimizer.zero_grad()
+# ── Section 6: Capacity check — run once, before training starts ──
+total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+n_examples = len(train_dataset)
+if total_params > n_examples:
+    print(f"⚠️ High risk: {total_params} params > {n_examples} examples")
+else:
+    print(f"✅ Healthy: {total_params} params << {n_examples} examples")
+# Our example: 11 parameters vs. 50,000 emails → 0.02%. Safe from overfitting.
+
+# ── Section 7: Training loop ──
+train_losses = []
+for epoch in range(20):                      # tune: increase + use early stopping (Section 8)
+    model.train()
+    epoch_loss = 0.0
+    for X_batch, y_batch in dataloader:       # one (32,3)/(32,1) slice of X_train/y_train per iteration
+        optimizer.zero_grad()                 # clear .grad from last batch — PyTorch accumulates by default
         y_pred = model(X_batch)               # forward pass (Steps 1–3)
-        loss = criterion(y_pred, y_batch)      # -log(ŷ), same as Step 4
-        loss.backward()                        # backprop (Steps 4–5)
-        optimizer.step()                       # gradient descent (Steps 4–5)
+        loss = criterion(y_pred, y_batch)     # -log(ŷ), same as Step 4
+        loss.backward()                       # backprop: computes .grad for every parameter (Steps 4–5)
+        optimizer.step()                      # W = W − η × W.grad, using those .grad values (Steps 4–5)
+        epoch_loss += loss.item()             # .item() pulls a plain Python float out of the loss tensor
+
+    avg_train_loss = epoch_loss / len(dataloader)   # mean loss across all batches this epoch
+    train_losses.append(avg_train_loss)
+
+    # Diagnostics for Section 9 — computed once per epoch, not used for training itself
+    grad_norm = sum(p.grad.norm().item() for p in model.parameters() if p.grad is not None)
+    with torch.no_grad():                     # inspection only — no gradient tracking needed
+        sample_acts = model[1](model[0](X_batch))          # model[0]=Linear, model[1]=ReLU — reruns just the hidden half
+        dead_pct = (sample_acts == 0).float().mean().item() * 100
+
+    print(f"Epoch {epoch+1:>3} | Train Loss: {avg_train_loss:.4f} | ∇ norm: {grad_norm:.4f} | Dead: {dead_pct:.1f}%")
+
+# ── Section 8: Validation — run at the end of every epoch, right after Section 7 ──
+best_val_loss = float('inf')
+patience, patience_counter = 5, 0             # epochs to wait before stopping early
+
+model.eval()                                   # turns off training-only layers like Dropout/BatchNorm
+with torch.no_grad():                          # no need to track gradients — no .backward() here
+    val_loss = criterion(model(X_val), y_val).item()   # forward pass only, on data never trained on
+
+if val_loss < best_val_loss:                   # new best — this epoch's weights generalise better
+    best_val_loss, patience_counter = val_loss, 0
+else:
+    patience_counter += 1                      # train loss can keep falling even as this happens
+    if patience_counter >= patience:
+        break                                  # stop now, keep the best_val_loss weights, not these
 ```
 
-**A tensor is more than an array.** It's what makes the above four lines work: PyTorch records every operation on a tensor in a computation graph, and `loss.backward()` replays that graph in reverse to compute every gradient automatically — the exact δ and gradient values calculated by hand in Steps 4–5, just for millions of examples instead of one.
+**A tensor is more than an array.** It's what makes the above lines work: PyTorch records every operation on a tensor in a computation graph, and `loss.backward()` replays that graph in reverse to compute every gradient automatically — the exact δ and gradient values calculated by hand in Steps 4–5, just for millions of examples instead of one.
+
+**What the training-loop diagnostics actually measure:**
+
+- **Gradient norm** — a single number for "how big were this step's corrections, overall?" `.norm()` squashes each parameter's gradient tensor down to one non-negative number (its size), and summing those gives an overall figure. It's just something to watch, not something the optimizer uses. Near-zero for many epochs signals vanishing gradients (learning has stalled); very large or spiking signals exploding gradients (updates too unstable).
+- **Dead neurons** — what fraction of hidden activations equal exactly 0 this batch. `model[0]`/`model[1]` are the hidden Linear and ReLU layers in order, so re-running just that half of the forward pass gives a<sub>H1</sub>/a<sub>H2</sub> for the whole batch; `== 0` flags what ReLU clipped. Purely diagnostic — it exists to catch a neuron like H2 going permanently silent before it wastes the rest of training.
+
+**What "patience" is actually protecting against:** train loss only measures fit to the data the weights are updating against — it can keep falling even after the network stops learning general rules and starts memorising quirks specific to the training emails (overfitting). Validation loss is the check, since `X_val`/`y_val` never enter a `.backward()` call: a rising `val_loss` while train loss keeps dropping is the earliest sign of memorisation. `patience_counter` exists because `val_loss` is noisy epoch to epoch, so one worse reading shouldn't stop training — it only grows on *consecutive* non-improving epochs, and training stops once it's failed to improve `patience` times in a row.
+
+**Dropout & weight decay** (not used in this walkthrough — a 3-weight, 2-neuron network has no real capacity to overfit, but both matter once a network is much bigger):
+
+| Technique | What it does | Objective | When to use |
+|---|---|---|---|
+| **Dropout** (`nn.Dropout(p=0.3–0.5)`) | During training only, each unit has probability *p* of being temporarily switched off, and a new random set gets dropped each batch. Turned off at test time (`model.eval()`). | Stops units co-adapting or leaning on one specific other unit always being present — spreads useful patterns across many neurons instead of a few fragile ones. | Once a network has many more parameters than training examples |
+| **Weight decay** (`weight_decay=1e-4` in the optimiser) | Adds a small penalty to the loss based on weight size, nudging the optimizer to prefer smaller weights whenever they fit the data just as well. | Very large weights are usually a sign the network is fitting noise rather than a general pattern — smaller weights tend to generalise better. | Same signal as above, or when validation loss rises while training loss keeps falling |
 
 ### Diagnostics & Rules of Thumb — reading the signals
 
@@ -350,6 +417,8 @@ for epoch in range(20):
 | 🟡 Loss plateaus early | η too small, or model lacks capacity | Raise η first; if that doesn't help, add neurons |
 | 🟢 Loss decreasing steadily | Healthy training | Keep going, watch validation loss |
 | 🟢 Gradient norm in 0.01–1.0 | Healthy signal strength | No action needed |
+| 🔴 Gradient norm near 0 for many epochs | Vanishing gradients — learning has stalled | Switch activation (Leaky ReLU/ELU), check initialisation, reduce depth |
+| 🔴 Gradient norm spiking / very large | Exploding gradients — updates too unstable | Lower η, add gradient clipping |
 | 🔴 High % of dead neurons | ReLU killing too many neurons at initialisation or during training | Switch to Leaky ReLU / ELU, or lower η |
 | 🔴 Validation loss rising while training loss falls (fits training but not validation) | Overfitting — model is memorising the training set | Add dropout / weight decay, use early stopping, reduce model size, or get more data |
 | 🟡 Parameters > training examples | Model likely too large for the dataset | Reduce architecture size, add regularisation, or get more data |
